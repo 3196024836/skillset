@@ -38,7 +38,8 @@
     {"id": "junie", "name": "Junie", "skillsDir": "~/.junie/skills", "detect": "~/.junie", "readsShared": false},
     {"id": "openhands", "name": "OpenHands", "skillsDir": "~/.openhands/skills", "detect": "~/.openhands", "readsShared": false},
     {"id": "crush", "name": "Crush", "skillsDir": "~/.config/crush/skills", "detect": "~/.config/crush", "readsShared": false},
-    {"id": "vibe", "name": "Mistral Vibe", "skillsDir": "~/.vibe/skills", "detect": "~/.vibe", "readsShared": false}
+    {"id": "vibe", "name": "Mistral Vibe", "skillsDir": "~/.vibe/skills", "detect": "~/.vibe", "readsShared": false},
+    {"id": "dsh", "name": "DeepSeek 桌面端 (dsh)", "skillsDir": "~/.dsh/skills", "detect": "~/.dsh", "readsShared": false}
   ],
   "rulesOnly": [
     {"id": "dsh", "name": "DeepSeek 桌面端 (dsh)", "detect": "~/.dsh", "rules": "~/.dsh/AGENTS.md", "block": true}

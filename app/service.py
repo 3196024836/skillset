@@ -120,21 +120,23 @@ class SkillService(McpMixin, RulesMixin, SyncMixin, KeyMixin, ExportMixin):
         """
         merged = {}
 
-        def add(path: Path, agentName: str, install: bool, legacy: bool, twin: Path = None):
+        def add(path: Path, agentName: str, install: bool, legacy: bool, twin: Path = None, agentId: str = ""):
             # 同一物理目录只保留一条，合并使用它的 AI 名称；twin 是旧目录对应的新目录
             key = _key(path)
-            entry = merged.setdefault(key, {"path": path, "agents": [], "install": False, "legacy": legacy,
+            entry = merged.setdefault(key, {"path": path, "agents": [], "ids": [], "install": False, "legacy": legacy,
                                             "twin": _key(twin) if twin else ""})
+            if agentId and agentId not in entry["ids"]:
+                entry["ids"].append(agentId)
             if agentName not in entry["agents"]:
                 entry["agents"].append(agentName)
             entry["install"] = entry["install"] or install
             entry["legacy"] = entry["legacy"] and legacy
 
         for agent, row in zip(self.agentsDef, self.agent_rows()):
-            add(Path(row["installDir"]), agent["name"], row["active"], False)
+            add(Path(row["installDir"]), agent["name"], row["active"], False, agentId=agent["id"])
             ownDir = cfg.expand_path(agent["skillsDir"])
             if ownDir.exists():
-                add(ownDir, agent["name"], False, False)
+                add(ownDir, agent["name"], False, False, agentId=agent["id"])
             for legacy in agent.get("legacyDirs", []):
                 legacyDir = cfg.expand_path(legacy)
                 if legacyDir.exists():
@@ -146,12 +148,19 @@ class SkillService(McpMixin, RulesMixin, SyncMixin, KeyMixin, ExportMixin):
             entry["label"] = " / ".join(entry["agents"][:4]) + (" 等" if len(entry["agents"]) > 4 else "")
         return result
 
-    def _install_dirs(self) -> list:
-        """返回当前要安装到的目录。
+    def _only(self, skillId: str) -> list:
+        """这个 skill 限定只装给哪些 AI（清单里的 only）；空表示装给所有目标 AI。"""
+        return self.library.load()["skills"].get(skillId, {}).get("only", [])
 
+    def _install_dirs(self, skillId: str = "") -> list:
+        """返回当前要安装到的目录；给了 skillId 就按它的 only 限定过滤。
+
+        :param skillId: skill 英文名，空表示不限定
         :returns: [Path]
         """
-        return [entry["path"] for entry in self._dirs() if entry["install"]]
+        only = self._only(skillId) if skillId else []
+        return [entry["path"] for entry in self._dirs()
+                if entry["install"] and (not only or set(only) & set(entry["ids"]))]
 
     # ------------------------------------------------------------------ 状态
 
@@ -270,11 +279,13 @@ class SkillService(McpMixin, RulesMixin, SyncMixin, KeyMixin, ExportMixin):
                 presentKeys = {_key(Path(row["dir"])) for row in copyRows}
                 # 旧目录和它对应的新目录都有这个 skill，同一个 AI 会读到两份
                 duplicate = any(row["legacy"] and row["twin"] in presentKeys for row in copyRows)
+                only = info.get("only", [])
                 missing = [entry["label"] for entry in dirs
-                           if entry["install"] and enabled and _key(entry["path"]) not in presentKeys]
+                           if entry["install"] and enabled and _key(entry["path"]) not in presentKeys
+                           and (not only or set(only) & set(entry["ids"]))]
                 skills.append({
                     "id": skillId, "nameZh": info.get("nameZh", ""), "note": info.get("note", ""),
-                    "group": info.get("group", ""), "description": skillfs.read_meta(metaSource)["description"],
+                    "group": info.get("group", ""), "only": info.get("only", []), "description": skillfs.read_meta(metaSource)["description"],
                     "inCloud": inCloud, "enabled": enabled, "copies": copyRows, "missing": missing,
                     "modified": any(row["state"] == "modified" for row in copyRows),
                     "duplicate": duplicate,
@@ -376,7 +387,7 @@ class SkillService(McpMixin, RulesMixin, SyncMixin, KeyMixin, ExportMixin):
         """
         source = self.library.skill_path(skillId)
         skipped = []
-        for directory in self._install_dirs():
+        for directory in self._install_dirs(skillId):
             target = directory / skillId
             if onlyExisting and not target.exists():
                 continue
@@ -406,7 +417,7 @@ class SkillService(McpMixin, RulesMixin, SyncMixin, KeyMixin, ExportMixin):
                 if not copies:
                     raise UserError(f"找不到 {skillId}")
                 newest = max(copies, key=skillfs.newest_mtime)
-                for directory in self._install_dirs():
+                for directory in self._install_dirs(skillId):
                     if not (directory / skillId).exists():
                         skillfs.copy_skill(newest, directory / skillId)
                 return {"message": f"已装到所有目标 AI：{skillId}"}
@@ -524,6 +535,12 @@ class SkillService(McpMixin, RulesMixin, SyncMixin, KeyMixin, ExportMixin):
             for key in ("nameZh", "note", "group"):
                 if key in fields:
                     entry[key] = str(fields[key]).strip()
+            if "only" in fields:
+                only = [str(item) for item in fields["only"]]
+                if only:
+                    entry["only"] = only
+                else:
+                    entry.pop("only", None)
             return {"message": "已保存", "warning": self._commit(manifest, f"编辑 {itemId}")}
 
     def upload_all(self) -> dict:
@@ -565,7 +582,7 @@ class SkillService(McpMixin, RulesMixin, SyncMixin, KeyMixin, ExportMixin):
                 if enabled:
                     before = len(self._copies(skillId, installOnly=True))
                     skipped += self._install(skillId, clean, force)
-                    installed += max(0, len(self._install_dirs()) - before)
+                    installed += max(0, len(self._install_dirs(skillId)) - before)
                     continue
                 for copy in self._copies(skillId):
                     if force or skillfs.dir_hash(copy) in clean:
