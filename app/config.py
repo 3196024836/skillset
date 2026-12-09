@@ -83,3 +83,11 @@ def load_agents() -> list:
     :returns: [{"id", "name", "skillsDir", "detect", ...}]
     """
     return json.loads(AgentsPath.read_text(encoding="utf-8"))["agents"]
+
+
+def load_rules_only() -> list:
+    """读只同步全局规则的软件（暂不管它的 skill 和 MCP）。
+
+    :returns: [{"id", "name", "rules", "detect", "block"}]
+    """
+    return json.loads(AgentsPath.read_text(encoding="utf-8")).get("rulesOnly", [])

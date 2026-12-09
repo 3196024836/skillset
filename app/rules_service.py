@@ -4,6 +4,8 @@
 - 通用部分的正本在库的 rules/global.md，所有 AI 都用这一份。
 - 某个 AI 专用的内容（例如只给 Antigravity 的说明）放在库的 rules/<AI id>.md，
   写进那个 AI 的规则文件时接在通用部分后面，中间用 Marker 这一行隔开。
+- 有的软件（DeepSeek 桌面端 dsh）的规则文件里还有别家的内容，不能整个覆盖：
+  这类（agents.json 的 rulesOnly，block=true）只管理 BlockBegin 到 BlockEnd 之间的一段，其余原样保留。
 - 库里存占位符（见 portable），写给 AI 时换成本机路径。
 - 每次写规则文件都记下写进去的内容指纹（data/rules_written.json）；之后文件和记录不一样，
   说明是在本机直接改过，同步时先把改动收进库，不会被云端版本盖掉。
@@ -31,6 +33,42 @@ def _rules_text(path: Path) -> str:
     if not path.is_file():
         return ""
     return path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+
+
+# 不能整个覆盖的规则文件里，Skillset 管理的那一段
+BlockBegin = "<!-- SKILLSET-RULES:BEGIN（这一段由 Skillset 同步，别的部分不会动） -->"
+BlockEnd = "<!-- SKILLSET-RULES:END -->"
+
+
+def _block_span(text: str) -> tuple:
+    """找到 Skillset 管理的那一段。
+
+    :param text: 规则文件全文
+    :returns: (开头位置, 结尾位置)；没有这一段返回 (-1, -1)
+    """
+    start = text.find(BlockBegin)
+    end = text.find(BlockEnd, start + 1) if start >= 0 else -1
+    return (start, end) if end >= 0 else (-1, -1)
+
+
+def _extract_block(text: str) -> str:
+    """取出文件里 Skillset 管理的那一段的内容，没有这一段返回空。"""
+    start, end = _block_span(text)
+    return text[start + len(BlockBegin):end].strip("\n") if start >= 0 else ""
+
+
+def _insert_block(text: str, inner: str) -> str:
+    """把 Skillset 管理的那一段放进文件：已有就换掉，没有就加在最后，别的内容不动。
+
+    :param text: 原文件全文（统一换行）
+    :param inner: 段内文本
+    :returns: 新全文
+    """
+    block = BlockBegin + "\n" + inner.strip("\n") + "\n" + BlockEnd
+    start, end = _block_span(text)
+    if start >= 0:
+        return text[:start] + block + text[end + len(BlockEnd):]
+    return (text.rstrip("\n") + "\n\n" if text.strip() else "") + block + "\n"
 
 
 def split_rules(text: str) -> tuple:
@@ -87,6 +125,10 @@ class RulesMixin:
             entry = merged.setdefault(str(path).lower(), {"path": path, "id": agent["id"], "agents": [], "install": False})
             entry["agents"].append(agent["name"])
             entry["install"] = entry["install"] or row["active"]
+        for agent in cfg.load_rules_only():
+            path = cfg.expand_path(agent["rules"])
+            merged[str(path).lower()] = {"path": path, "id": agent["id"], "agents": [agent["name"]],
+                                         "block": bool(agent.get("block")), "install": cfg.expand_path(agent["detect"]).exists()}
         result = [entry for entry in merged.values() if entry["install"] or entry["path"].is_file()]
         for entry in result:
             entry["label"] = " / ".join(entry["agents"])
@@ -96,13 +138,22 @@ class RulesMixin:
         """某个 AI 专用规则在库里的位置。"""
         return self.library.rulesPath.parent / f"{agentId}.md"
 
+    def _entry_text(self, entry: dict) -> str:
+        """这个规则文件里归 Skillset 管的内容：整个文件，或（block 类）只有那一段。"""
+        text = _rules_text(entry["path"])
+        return _extract_block(text) if entry.get("block") else text
+
+    def _entry_exists(self, entry: dict) -> bool:
+        """规则文件里已经有 Skillset 管的内容（block 类要有那一段才算）。"""
+        return entry["path"].is_file() and (not entry.get("block") or bool(self._entry_text(entry)))
+
     def _rules_expected(self, entry: dict) -> str:
         """这个规则文件应该是什么内容（库里的写法，带占位符）。"""
         return compose_rules(_rules_text(self.library.rulesPath), _rules_text(self._extra_path(entry["id"])))
 
     def _rules_same(self, entry: dict) -> bool:
         """规则文件和库里的一样（路径写法不同不算不一样）。"""
-        return _fingerprint(_rules_text(entry["path"])) == _fingerprint(self._rules_expected(entry))
+        return _fingerprint(self._entry_text(entry)) == _fingerprint(self._rules_expected(entry))
 
     # -------------------------------------------------- 写入记录
 
@@ -120,7 +171,8 @@ class RulesMixin:
         mcp.backup(path, "rules")
         path.parent.mkdir(parents=True, exist_ok=True)
         text = portable.expand(self._rules_expected(entry))
-        path.write_text(text, encoding="utf-8", newline="\n")
+        whole = _insert_block(_rules_text(path), text) if entry.get("block") else text
+        path.write_text(whole, encoding="utf-8", newline="\n")
         self._remember(path, text)
 
     def _remember(self, path: Path, text: str) -> None:
@@ -142,7 +194,7 @@ class RulesMixin:
         inCloud = self.library.rulesPath.is_file()
         rows = []
         for entry in self._rules_targets():
-            exists = entry["path"].is_file()
+            exists = self._entry_exists(entry)
             state = "missing" if not exists else ("same" if inCloud and self._rules_same(entry) else "different")
             rows.append({"path": str(entry["path"]), "label": entry["label"], "exists": exists, "state": state,
                          "install": entry["install"], "extra": self._extra_path(entry["id"]).is_file()})
@@ -195,9 +247,9 @@ class RulesMixin:
         with self.lock:
             known = {str(entry["path"]).lower(): entry for entry in self._rules_targets()}
             entry = known.get(str(path).lower())
-            if entry is None or not entry["path"].is_file():
+            if entry is None or not self._entry_exists(entry):
                 raise self.UserError(f"不是可导入的规则文件：{path}")
-            common, extra = split_rules(_rules_text(entry["path"]))
+            common, extra = split_rules(self._entry_text(entry))
             self._save_master(common)
             self._save_extra(entry["id"], extra)
             return {"message": f"已从 {entry['path']} 导入。",
@@ -213,14 +265,14 @@ class RulesMixin:
             if not self.library.rulesPath.is_file():
                 raise self.UserError("还没有全局规则，先写好保存，或从某个 AI 导入一份")
             targets = [entry for entry in self._rules_targets() if entry["install"]]
-            different = [str(entry["path"]) for entry in targets if entry["path"].is_file() and not self._rules_same(entry)]
+            different = [str(entry["path"]) for entry in targets if self._entry_exists(entry) and not self._rules_same(entry)]
             if different and not force:
                 return {"needConfirm": "这些规则文件和正本不一样，会被覆盖（原文件先备份到 data/backups）：\n"
                                        + "\n".join(different) + "\n\n要覆盖吗？"}
             written = []
             for entry in targets:
-                if entry["path"].is_file() and self._rules_same(entry):
-                    self._remember(entry["path"], _rules_text(entry["path"]))
+                if self._entry_exists(entry) and self._rules_same(entry):
+                    self._remember(entry["path"], self._entry_text(entry))
                     continue
                 self._write_rules(entry)
                 written.append(str(entry["path"]))
@@ -241,9 +293,9 @@ class RulesMixin:
         """
         lines = []
         if not self.library.rulesPath.is_file():
-            source = next((entry for entry in self._rules_targets() if entry["path"].is_file()), None)
+            source = next((entry for entry in self._rules_targets() if self._entry_exists(entry)), None)
             if source:
-                common, extra = split_rules(_rules_text(source["path"]))
+                common, extra = split_rules(self._entry_text(source))
                 self._save_master(common)
                 self._save_extra(source["id"], extra)
                 lines.append(f"全局规则：云端还没有，用 {source['label']} 的规则文件建了正本")
@@ -253,12 +305,12 @@ class RulesMixin:
         edited = []
         for entry in self._rules_targets():
             path = entry["path"]
-            if not path.is_file():
+            if not self._entry_exists(entry):
                 continue
             if self._rules_same(entry):
-                self._remember(path, _rules_text(path))
+                self._remember(path, self._entry_text(entry))
                 continue
-            text = _rules_text(path)
+            text = self._entry_text(entry)
             recorded = written.get(str(path).lower())
             if not recorded or recorded == _fingerprint(text):
                 continue
@@ -286,10 +338,10 @@ class RulesMixin:
             if not entry["install"]:
                 continue
             path = entry["path"]
-            if path.is_file() and self._rules_same(entry):
-                self._remember(path, _rules_text(path))
+            if self._entry_exists(entry) and self._rules_same(entry):
+                self._remember(path, self._entry_text(entry))
                 continue
-            if not path.is_file() or force:
+            if not self._entry_exists(entry) or force:
                 self._write_rules(entry)
                 written += 1
             else:

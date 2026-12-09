@@ -334,6 +334,23 @@ def test_mcp_rules(service, home: Path, UserError) -> None:
     check((home / ".codex/AGENTS.md").read_bytes() == b"# rules A\n", "应用后 Codex 规则和正本一致")
     check(list((WorkDir / "data/backups").glob("*-rules-AGENTS.md")), "覆盖规则前做了备份")
 
+    # dsh 的规则文件里有别家的内容：只管 Skillset 那一段，别的不动
+    dshRules = home / ".dsh/AGENTS.md"
+    dshRules.parent.mkdir()
+    foreign = "<!-- OTHER:BEGIN -->\n别家的入口\n<!-- OTHER:END -->\n"
+    dshRules.write_text(foreign, encoding="utf-8")
+    dshState = {target["label"]: target["state"] for target in service.state()["rules"]["targets"]}
+    check(dshState.get("DeepSeek 桌面端 (dsh)") == "missing", f"dsh 里还没有 Skillset 那一段 {dshState}")
+    service.sync_all()
+    written = dshRules.read_text(encoding="utf-8")
+    check(written.startswith(foreign) and "# rules A" in written, "dsh 写进规则，别家内容原样保留")
+    service.sync_all()
+    check(dshRules.read_text(encoding="utf-8") == written, "再同步一次 dsh 文件不变")
+    dshRules.write_text(written.replace("# rules A", "# rules A\nfrom dsh"), encoding="utf-8")
+    service.sync_pull()
+    check("from dsh" in service.state()["rules"]["text"] and foreign in dshRules.read_text(encoding="utf-8"),
+          "在 dsh 里改的规则收进正本，别家内容仍在")
+
 
 def test_keys(service) -> None:
     """密钥：保存、遮挡、加密落盘、命令行注入与自动换 key、备份、CSV 导入。"""
